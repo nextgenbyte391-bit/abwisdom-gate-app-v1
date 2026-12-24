@@ -1,0 +1,101 @@
+name: Wisdom Gate Press APK
+
+on:
+  push:
+    branches:
+      - '**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Extract Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(wisdom-gate-us-admin-apk-github*.zip)
+          if (( ${#files[@]} != 1 )); then
+            echo "::error::Keep exactly one wisdom-gate-us-admin-apk-github ZIP."
+            exit 1
+          fi
+          unzip -tq "${files[0]}"
+          mkdir -p "$RUNNER_TEMP/src"
+          unzip -qo "${files[0]}" -d "$RUNNER_TEMP/src"
+          cd "$RUNNER_TEMP/src"
+          test -f settings.gradle.kts
+          test -f app/build.gradle.kts
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK 34
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Android APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          gradle clean :app:assembleRelease --no-daemon --stacktrace --max-workers=2 -x lintVitalRelease
+
+      - name: Sign and verify APK
+        shell: bash
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ks="$RUNNER_TEMP/signing.jks"
+          if [[ -n "$KS_B64" ]]; then
+            printf '%s' "$KS_B64" | base64 -d > "$ks"
+          else
+            export STORE_PASS="$(openssl rand -hex 24)"
+            export KEY_PASS="$STORE_PASS"
+            export KEY_ALIAS=press-test
+            keytool -genkeypair -alias "$KEY_ALIAS" -storetype JKS -keystore "$ks" \
+              -storepass:env STORE_PASS -keypass:env KEY_PASS \
+              -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=Wisdom Gate Press"
+          fi
+          signer="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          out="$GITHUB_WORKSPACE/WisdomGatePress-Admin.apk"
+          "$signer" sign --ks "$ks" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS \
+            --out "$out" "$RUNNER_TEMP/src/app/build/outputs/apk/release/app-release-unsigned.apk"
+          "$signer" verify "$out"
+          rm -f "$ks"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          path: WisdomGatePress-Admin.apk
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+          
